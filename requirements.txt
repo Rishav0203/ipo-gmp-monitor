@@ -1,3 +1,4 @@
 streamlit
+cloudscraper
 requests
 beautifulsoup4
