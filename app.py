@@ -1,6 +1,5 @@
 import re
 import time
-import json
 import cloudscraper
 import streamlit as st
 from bs4 import BeautifulSoup
@@ -27,64 +26,46 @@ def num(txt):
     return float(m[0]) if m else 0.0
 
 
-def clean(txt):
-    return BeautifulSoup(str(txt), "html.parser").get_text(" ", strip=True)
+def fmt_rupee(val):
+    return f"₹{val:,.2f}".rstrip("0").rstrip(".")
 
 
-def is_open_mainboard(text_blob):
-    low = text_blob.lower()
+def extract_date(txt):
+    m = re.search(r"\b\d{1,2}-[A-Za-z]{3}(?:-\d{2,4})?\b", str(txt))
+    return m.group(0) if m else "-"
+
+
+def clean_name(raw):
+    txt = re.sub(r"\[email.*?\]", "", raw)
+    txt = re.sub(r"\s*\([^)]*%[^)]*\)", "", txt)
+    txt = re.sub(r"\s+(U|O|C|L|CT)$", "", txt.strip())
+    return txt.strip()
+
+
+def is_open_or_upcoming(raw_name, full_row_text):
+    low = full_row_text.lower()
     if re.search(r"\bsme\b", low):
         return False
     if any(w in low for w in ["closed", "allotted", "listed", "withdrawn"]):
         return False
+    # InvestorGain status suffix: U = Upcoming, O = Open, C = Closed, L = Listed
+    if re.search(r"\b(C|L|CT)\s*$", raw_name.strip()):
+        return False
+    if "[email" in raw_name.lower():
+        return False
     return True
 
 
-def fetch_ig_json(scraper):
-    now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    url = f"https://webnodejs.investorgain.com/cloud/report/data-read/331/1/{now.month}/{now.year}/{now.year}-27/0/all?v={int(time.time())}"
-    r = scraper.get(
-        url,
-        headers={
-            "Referer": "https://www.investorgain.com/",
-            "Origin": "https://www.investorgain.com",
-        },
-        timeout=25,
+def fetch_ig_html():
+    scraper = cloudscraper.create_scraper(
+        browser={"browser": "chrome", "platform": "windows", "mobile": False}
     )
-    r.raise_for_status()
-    items = r.json().get("reportTableData", [])
-    rows = []
-    for item in items:
-        cleaned = {k.lstrip("~"): clean(v) for k, v in item.items()}
-        name = cleaned.get("IPO") or cleaned.get("Name") or ""
-        status_str = f"{name} {cleaned.get('Status', '')} {cleaned.get('Category', '')}"
-        if not name or not is_open_mainboard(status_str):
-            continue
-        price = num(cleaned.get("Price", 0))
-        gmp = num(cleaned.get("GMP", 0))
-        lot = int(num(cleaned.get("Lot") or cleaned.get("Min Lot") or 0))
-        if price <= 0 or lot <= 0:
-            continue
-        rows.append((
-            name,
-            price,
-            price + gmp,
-            gmp,
-            lot,
-            gmp * lot,
-            cleaned.get("Close", "-"),
-            cleaned.get("Listing", "-"),
-        ))
-    return rows, f"IG-API ({len(items)} raw)"
-
-
-def fetch_ig_html(scraper):
     r = scraper.get("https://www.investorgain.com/report/live-ipo-gmp/331/", timeout=25)
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
     table = soup.select_one("table")
     if not table:
-        return [], "IG-HTML (no table)"
+        raise RuntimeError("No table returned")
     trs = table.select("tr")
     headers = [th.get_text(" ", strip=True).lower() for th in trs[0].find_all(["th", "td"])]
 
@@ -106,7 +87,8 @@ def fetch_ig_html(scraper):
         tds = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
         if len(tds) <= max(i_name, i_price, i_gmp, i_lot):
             continue
-        if not is_open_mainboard(" ".join(tds)):
+        raw_name = tds[i_name]
+        if not is_open_or_upcoming(raw_name, " ".join(tds)):
             continue
         price = num(tds[i_price])
         gmp = num(tds[i_gmp])
@@ -114,33 +96,23 @@ def fetch_ig_html(scraper):
         if price <= 0 or lot <= 0:
             continue
         rows.append((
-            tds[i_name],
+            clean_name(raw_name),
             price,
             price + gmp,
             gmp,
             lot,
             gmp * lot,
-            tds[i_close] if len(tds) > i_close else "-",
-            tds[i_list] if len(tds) > i_list else "-",
+            extract_date(tds[i_close]) if len(tds) > i_close else "-",
+            extract_date(tds[i_list]) if len(tds) > i_list else "-",
         ))
-    return rows, f"IG-HTML ({len(trs)-1} raw)"
+    if not rows:
+        raise RuntimeError("No open/upcoming Mainboard IPOs right now")
+    return rows
 
 
 @st.cache_data(ttl=180)
-def fetch_ipos():
-    scraper = cloudscraper.create_scraper(
-        browser={"browser": "chrome", "platform": "windows", "mobile": False}
-    )
-    notes = []
-    for fn in (fetch_ig_json, fetch_ig_html):
-        try:
-            rows, route = fn(scraper)
-            if rows:
-                return rows, route
-            notes.append(f"{route}: 0 open mainboard")
-        except Exception as e:
-            notes.append(str(e))
-    raise RuntimeError(" | ".join(notes))
+def get_cached_ipos():
+    return fetch_ig_html()
 
 
 if "last_good" not in st.session_state:
@@ -150,10 +122,10 @@ now = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %H:%M:%S IST")
 status_tag, last_err = "", ""
 
 try:
-    data, route = fetch_ipos()
+    data = get_cached_ipos()
     if data:
         st.session_state.last_good = (data, now)
-        status_tag = f"Updated: {now} | {route}"
+        status_tag = f"Updated: {now}"
 except Exception as e:
     last_err = str(e)
 
@@ -174,14 +146,14 @@ if st.session_state.last_good:
         disp = f"★ {name}" if prof > 2000 else name
         html += (
             f'<tr class="{cls}"><td>{disp}</td>'
-            f'<td class="num">₹{price:,.0f}</td><td class="num">₹{est:,.0f}</td>'
-            f'<td class="num">₹{gmp:,.0f}</td><td class="num">{lot:,}</td>'
+            f'<td class="num">{fmt_rupee(price)}</td><td class="num">{fmt_rupee(est)}</td>'
+            f'<td class="num">{fmt_rupee(gmp)}</td><td class="num">{lot:,}</td>'
             f'<td class="num">₹{prof:,.0f}</td><td class="ctr">{ld}</td>'
             f'<td class="ctr">{lsd}</td></tr>'
         )
     st.markdown(html + "</tbody></table>", unsafe_allow_html=True)
 else:
-    st.warning(f"No open/upcoming Mainboard IPOs right now or parser mismatch. ({last_err})")
+    st.info(f"No open or upcoming Mainboard IPOs right now. ({last_err})")
 
 st.caption("Auto-refreshes every 3 minutes with cloudscraper & cache protection")
 time.sleep(180)
