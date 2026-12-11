@@ -31,6 +31,15 @@ def clean(txt):
     return BeautifulSoup(str(txt), "html.parser").get_text(" ", strip=True)
 
 
+def is_open_mainboard(text_blob):
+    low = text_blob.lower()
+    if re.search(r"\bsme\b", low):
+        return False
+    if any(w in low for w in ["closed", "allotted", "listed", "withdrawn"]):
+        return False
+    return True
+
+
 def fetch_ig_json(scraper):
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     url = f"https://webnodejs.investorgain.com/cloud/report/data-read/331/1/{now.month}/{now.year}/{now.year}-27/0/all?v={int(time.time())}"
@@ -43,56 +52,78 @@ def fetch_ig_json(scraper):
         timeout=25,
     )
     r.raise_for_status()
+    items = r.json().get("reportTableData", [])
     rows = []
-    for item in r.json().get("reportTableData", []):
-        low = json.dumps(item).lower()
-        if "sme" in low or any(w in low for w in ["closed", "allotted", "listed"]):
+    for item in items:
+        cleaned = {k.lstrip("~"): clean(v) for k, v in item.items()}
+        name = cleaned.get("IPO") or cleaned.get("Name") or ""
+        status_str = f"{name} {cleaned.get('Status', '')} {cleaned.get('Category', '')}"
+        if not name or not is_open_mainboard(status_str):
             continue
-        price = num(clean(item.get("Price", 0)))
-        gmp = num(clean(item.get("GMP", 0)))
-        lot = int(num(clean(item.get("Lot", 0))))
+        price = num(cleaned.get("Price", 0))
+        gmp = num(cleaned.get("GMP", 0))
+        lot = int(num(cleaned.get("Lot") or cleaned.get("Min Lot") or 0))
         if price <= 0 or lot <= 0:
             continue
         rows.append((
-            clean(item.get("IPO", "")),
+            name,
             price,
             price + gmp,
             gmp,
             lot,
             gmp * lot,
-            clean(item.get("Close", "-")),
-            clean(item.get("Listing", "-")),
+            cleaned.get("Close", "-"),
+            cleaned.get("Listing", "-"),
         ))
-    return rows, "IG-API"
+    return rows, f"IG-API ({len(items)} raw)"
 
 
 def fetch_ig_html(scraper):
     r = scraper.get("https://www.investorgain.com/report/live-ipo-gmp/331/", timeout=25)
     r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+    table = soup.select_one("table")
+    if not table:
+        return [], "IG-HTML (no table)"
+    trs = table.select("tr")
+    headers = [th.get_text(" ", strip=True).lower() for th in trs[0].find_all(["th", "td"])]
+
+    def col_idx(keywords, default):
+        for i, h in enumerate(headers):
+            if any(k in h for k in keywords):
+                return i
+        return default
+
+    i_name = col_idx(["ipo", "name"], 0)
+    i_price = col_idx(["price"], 1)
+    i_gmp = col_idx(["gmp"], 2)
+    i_lot = col_idx(["lot"], 4)
+    i_close = col_idx(["close"], 6)
+    i_list = col_idx(["listing", "list"], 7)
+
     rows = []
-    for tr in BeautifulSoup(r.text, "html.parser").select("table tr")[1:]:
+    for tr in trs[1:]:
         tds = [td.get_text(" ", strip=True) for td in tr.find_all(["td", "th"])]
-        if len(tds) < 7:
+        if len(tds) <= max(i_name, i_price, i_gmp, i_lot):
             continue
-        low = " ".join(tds).lower()
-        if "sme" in low or any(w in low for w in ["closed", "allotted", "listed"]):
+        if not is_open_mainboard(" ".join(tds)):
             continue
-        price = num(tds[2])
-        gmp = num(tds[3])
-        lot = int(num(tds[5]))
+        price = num(tds[i_price])
+        gmp = num(tds[i_gmp])
+        lot = int(num(tds[i_lot]))
         if price <= 0 or lot <= 0:
             continue
         rows.append((
-            tds[0],
+            tds[i_name],
             price,
             price + gmp,
             gmp,
             lot,
             gmp * lot,
-            tds[6],
-            tds[7] if len(tds) > 7 else "-",
+            tds[i_close] if len(tds) > i_close else "-",
+            tds[i_list] if len(tds) > i_list else "-",
         ))
-    return rows, "IG-HTML"
+    return rows, f"IG-HTML ({len(trs)-1} raw)"
 
 
 @st.cache_data(ttl=180)
@@ -100,15 +131,16 @@ def fetch_ipos():
     scraper = cloudscraper.create_scraper(
         browser={"browser": "chrome", "platform": "windows", "mobile": False}
     )
-    errs = []
+    notes = []
     for fn in (fetch_ig_json, fetch_ig_html):
         try:
             rows, route = fn(scraper)
             if rows:
                 return rows, route
+            notes.append(f"{route}: 0 open mainboard")
         except Exception as e:
-            errs.append(str(e))
-    raise RuntimeError(" | ".join(errs) if errs else "No open Mainboard IPOs found")
+            notes.append(str(e))
+    raise RuntimeError(" | ".join(notes))
 
 
 if "last_good" not in st.session_state:
@@ -149,7 +181,7 @@ if st.session_state.last_good:
         )
     st.markdown(html + "</tbody></table>", unsafe_allow_html=True)
 else:
-    st.warning(f"Fetching Mainboard IPO data... will retry automatically. (Detail: {last_err})")
+    st.warning(f"No open/upcoming Mainboard IPOs right now or parser mismatch. ({last_err})")
 
 st.caption("Auto-refreshes every 3 minutes with cloudscraper & cache protection")
 time.sleep(180)
