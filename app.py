@@ -1,17 +1,31 @@
-import re, sys, time, requests
+import re
+import requests
+import pandas as pd
+import streamlit as st
+import streamlit.components.v1 as components
 from datetime import datetime
 from bs4 import BeautifulSoup
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
-from rich import box
-from rich.console import Console
-from rich.live import Live
-from rich.table import Table
 
-HEADERS = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
+st.set_page_config(page_title="IPO GMP & Retail Odds", page_icon="📈", layout="wide")
+
+st.markdown("""
+<style>
+    .block-container { padding-top: 1rem; padding-bottom: 1rem; padding-left: 0.6rem; padding-right: 0.6rem; }
+    h1 { font-size: 1.35rem !important; margin-bottom: 0.2rem !important; }
+    .stDataFrame { font-size: 0.85rem; }
+</style>
+""", unsafe_allow_html=True)
+
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
+}
 
 def parse_num(text):
-    m = re.search(r'-?\d+(?:\.\d+)?', text.replace(',', ''))
+    m = re.search(r'-?\d+(?:\.\d+)?', str(text).replace(',', ''))
     return float(m.group()) if m else None
 
 def format_allotment_odds(sub_val):
@@ -55,11 +69,9 @@ def is_open_or_upcoming(close_str, list_str, row_text):
         if d_str and d_str != '-':
             for fmt in ('%d-%b-%Y', '%d-%b'):
                 try:
-                    dt = datetime.strptime(d_str.strip(), fmt).date()
-                    if fmt == '%d-%b':
-                        dt = dt.replace(year=year)
-                        if (dt - today).days < -180:
-                            dt = dt.replace(year=year + 1)
+                    dt = datetime.strptime(f"{d_str.strip()}-{year}", '%d-%b-%Y').date() if fmt == '%d-%b' else datetime.strptime(d_str.strip(), fmt).date()
+                    if fmt == '%d-%b' and (dt - today).days < -180:
+                        dt = dt.replace(year=year + 1)
                     if d_str == close_str and dt < today:
                         return False
                     if d_str == list_str and dt <= today:
@@ -69,20 +81,26 @@ def is_open_or_upcoming(close_str, list_str, row_text):
                     pass
     return True
 
-def build_table():
+@st.cache_data(ttl=60, show_spinner="Fetching live IPO GMP & Retail Odds...")
+def get_ipo_data():
     sess = requests.Session()
     sess.mount('https://', HTTPAdapter(max_retries=Retry(total=3, backoff_factor=1)))
     r = sess.get('https://www.investorgain.com/report/live-ipo-gmp/331/', headers=HEADERS, timeout=30)
+    r.raise_for_status()
     soup = BeautifulSoup(r.text, 'html.parser')
+    tables = soup.select('table')
+    if not tables:
+        return pd.DataFrame(), datetime.now().strftime('%H:%M:%S'), f"Blocked or empty HTML from InvestorGain (HTTP {r.status_code})"
+
     rii_by_id, rii_by_name = fetch_retail_map(sess)
-    now = datetime.now().strftime('%H:%M:%S')
-    table = Table(title=f'Open & Upcoming Mainboard IPOs (Updated: {now})', box=box.SQUARE, show_lines=True, padding=(0, 1))
-    for h, j in [('IPO Name','left'),('Price','right'),('Est. List','right'),('GMP','right'),('Lot','right'),('Profit/Lot','right'),('Retail Odds','center'),('Last Date','center'),('List Date','center')]:
-        table.add_column(h, justify=j, no_wrap=True)
     headers = [th.get_text(' ', strip=True).lower() for th in soup.select('table th')]
     idx = lambda ks, d: next((i for i, h in enumerate(headers) if any(k in h for k in ks)), d)
-    i_name, i_gmp, i_price, i_sub, i_lot, i_close, i_list = idx(['name'], 0), idx(['gmp'], 1), idx(['price'], 4), idx(['retail', 'sub'], 5), idx(['lot'], 7), idx(['close'], 9), idx(['listing'], 11)
-    gt = chr(62)
+    i_name, i_gmp, i_price, i_sub, i_lot, i_close, i_list = (
+        idx(['name'], 0), idx(['gmp'], 1), idx(['price'], 4),
+        idx(['retail', 'sub'], 5), idx(['lot'], 7), idx(['close'], 9), idx(['listing'], 11)
+    )
+
+    rows = []
     for row in soup.select('table tr'):
         cols = [c.get_text(' ', strip=True) for c in row.find_all('td')]
         if len(cols) >= 7 and cols[i_name] and 'name' not in cols[i_name].lower():
@@ -91,8 +109,10 @@ def build_table():
             list_str = get(i_list).split()[0] if get(i_list) != '-' else '-'
             if not is_open_or_upcoming(close_str, list_str, ' '.join(cols)):
                 continue
+
             price_str, lot_str = get(i_price), get(i_lot)
             name_clean = re.sub(r'\s*\(IPO\s*\)?[UOC]\s*$', '', get(i_name)).strip()
+
             a = row.find('a', href=True)
             m_id = re.search(r'/(\d+)/?$', a['href']) if a else None
             name_key = re.sub(r'\s+ipo.*$', '', name_clean, flags=re.I).strip().lower()
@@ -102,29 +122,68 @@ def build_table():
             if retail_val is None and get(i_sub) != '-':
                 retail_val = parse_num(get(i_sub))
             odds_str = format_allotment_odds(retail_val)
+
             gmp_raw = get(i_gmp)
             gmp_clean = (gmp_raw.split(')')[0] + ')' if ')' in gmp_raw else gmp_raw).replace('â‚¹ ', 'Rs.').replace('â‚¹', 'Rs.')
             p_val, l_val = parse_num(price_str), parse_num(lot_str)
             g_val = parse_num(gmp_clean) if '--' not in gmp_clean else 0.0
+
             est_str = f'Rs.{p_val + (g_val or 0.0):g} ({((g_val or 0.0) / p_val) * 100:+.1f}%)' if p_val else '-'
             profit = (g_val or 0.0) * l_val if (l_val is not None and '--' not in gmp_clean) else None
             profit_str = f'Rs.{profit:,.0f}' if profit is not None else '-'
             p_num = profit if profit is not None else -1e9
-            is_star = eval(f'p_num {gt} 2000')
-            st = 'bold bright_white' if is_star else ('bright_green' if p_num >= 1000 else 'bright_red')
-            table.add_row(f'★ {name_clean}' if is_star else name_clean, f'Rs.{price_str}' if price_str != '-' else '-', est_str, gmp_clean, lot_str, profit_str, odds_str, close_str, list_str, style=st)
-    return table
+            is_star = p_num > 2000
 
-if __name__ == '__main__':
-    c = Console(width=160)
-    if '--watch' in sys.argv:
-        sec = int(sys.argv[sys.argv.index('--watch') + 1]) if len(sys.argv) > sys.argv.index('--watch') + 1 else 60
-        import os
-        while True:
-            tbl = build_table()
-            os.system('cls')
-            c.print(tbl)
-            time.sleep(sec)
+            rows.append({
+                'IPO Name': f'★ {name_clean}' if is_star else name_clean,
+                'Price': f'Rs.{price_str}' if price_str != '-' else '-',
+                'Est. List': est_str,
+                'GMP': gmp_clean,
+                'Lot': lot_str,
+                'Profit/Lot': profit_str,
+                'Retail Odds': odds_str,
+                'Last Date': close_str,
+                'List Date': list_str,
+                '_profit_num': p_num
+            })
+    return pd.DataFrame(rows), datetime.now().strftime('%H:%M:%S'), None
+
+st.title("📈 Mainboard IPOs & Retail Odds")
+col1, col2 = st.columns([2, 1])
+auto_refresh = col1.toggle("Auto-refresh (60s)", value=True)
+if col2.button("🔄 Refresh Now"):
+    st.cache_data.clear()
+    st.rerun()
+
+try:
+    df, updated_at, err_msg = get_ipo_data()
+except Exception as e:
+    df, updated_at, err_msg = pd.DataFrame(), datetime.now().strftime('%H:%M:%S'), str(e)
+
+st.caption(f"Last updated: {updated_at} • ★ Profit/Lot > ₹2,000")
+
+def highlight_row(row):
+    p = row['_profit_num']
+    if p > 2000:
+        return ['color: #ffffff; font-weight: bold; background-color: #1f2937'] * len(row)
+    elif p >= 1000:
+        return ['color: #22c55e; font-weight: 600'] * len(row)
     else:
-        c.print(build_table())
+        return ['color: #ef4444'] * len(row)
 
+if err_msg:
+    st.error(f"Fetch issue: {err_msg}")
+elif not df.empty:
+    styled = df.style.apply(highlight_row, axis=1)
+    st.dataframe(
+        styled,
+        column_order=['IPO Name', 'Price', 'Est. List', 'GMP', 'Lot', 'Profit/Lot', 'Retail Odds', 'Last Date', 'List Date'],
+        hide_index=True,
+        use_container_width=True,
+        height=460
+    )
+else:
+    st.warning("No open or upcoming mainboard IPOs found.")
+
+if auto_refresh:
+    components.html("<script>setTimeout(function(){ window.parent.location.reload(); }, 60000);</script>", height=0)
