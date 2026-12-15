@@ -99,8 +99,31 @@ def format_retail_odds(rii_val):
     return f"1 out of {math.ceil(rii_val):,}"
 
 
+def extract_raw_rii_from_cells(cells, i_rii=-1):
+    """Extracts the raw RII subscription multiple (e.g. 46.87), ignoring '1 out of N' odds strings."""
+    if 0 <= i_rii < len(cells):
+        cell = re.sub(r"1\s*out\s*of\s*\d+", "", cells[i_rii], flags=re.I)
+        val = parse_number(cell)
+        if val > 0:
+            return val
+
+    # Scan subscription columns (QIB, NII, RII, Total) and take the 3rd numeric multiple (RII)
+    multiples = []
+    for c in cells[1:]:
+        if "out of" in c.lower() or "₹" in c or "rs" in c.lower():
+            continue
+        m = re.search(r"\b(\d+(?:\.\d+)?)\s*x?\b", c, flags=re.I)
+        if m:
+            v = float(m.group(1))
+            if 0 < v < 5000:
+                multiples.append(v)
+    if len(multiples) >= 3:
+        return multiples[2]
+    return 0.0
+
+
 def fetch_rii_map(sess, ts):
-    """Fetches true Retail (RII) subscription values from InvestorGain's Live Subscription report (333)."""
+    """Fetches exact raw NSE/BSE Retail (RII) subscription multiples from InvestorGain report 333."""
     rii_map = {}
     try:
         sub_url = f"https://www.investorgain.com/report/ipo-subscription-live/333/?_={ts}"
@@ -110,10 +133,9 @@ def fetch_rii_map(sess, ts):
         soup = BeautifulSoup(r.text, "html.parser")
         headers = [th.get_text(" ", strip=True).lower() for th in soup.select("table th")]
 
-        # Locate Name and RII (Retail) columns dynamically
         i_name = next((i for i, h in enumerate(headers) if "name" in h or "ipo" in h), 0)
         i_rii = next(
-            (i for i, h in enumerate(headers) if any(k in h for k in ("rii", "retail")) and "nii" not in h),
+            (i for i, h in enumerate(headers) if any(k in h for k in ("rii", "retail")) and "nii" not in h and "odds" not in h and "chance" not in h),
             -1,
         )
 
@@ -125,15 +147,7 @@ def fetch_rii_map(sess, ts):
             if not key:
                 continue
 
-            rii_val = 0.0
-            if 0 <= i_rii < len(cols):
-                rii_val = parse_number(cols[i_rii])
-            else:
-                # Fallback: on InvestorGain subscription table, columns after QIB/NII hold RII
-                x_vals = [parse_number(c) for c in cols[2:9] if re.search(r"\d+(?:\.\d+)?", c)]
-                if len(x_vals) >= 3:
-                    rii_val = x_vals[2]
-
+            rii_val = extract_raw_rii_from_cells(cols, i_rii)
             if rii_val > 0:
                 rii_map[key] = rii_val
     except Exception:
@@ -142,7 +156,7 @@ def fetch_rii_map(sess, ts):
 
 
 def fetch_single_rii_fallback(sess, detail_url, ts):
-    """Fallback: checks /subscription/<slug>/<id>/ if not present in report 333."""
+    """Fallback: extracts exact raw RII multiple from /subscription/<slug>/<id>/ table."""
     if not detail_url:
         return 0.0
     sub_page = detail_url.replace("/gmp/", "/subscription/")
@@ -152,11 +166,23 @@ def fetch_single_rii_fallback(sess, detail_url, ts):
             soup = BeautifulSoup(r.text, "html.parser")
             for tr in soup.select("table tr"):
                 cells = [td.get_text(" ", strip=True) for td in tr.find_all(["th", "td"])]
-                if cells and any(k in cells[0].lower() for k in ("retail", "rii")) and "nii" not in cells[0].lower():
+                if not cells:
+                    continue
+                cat = cells[0].lower()
+                if any(k in cat for k in ("retail", "rii")) and "nii" not in cat:
+                    # Find 'Subscription' or 'Times' column value, skipping '1 out of N' odds text
                     for c in reversed(cells[1:]):
-                        m = re.search(r"(\d+(?:\.\d+)?)\s*x?\b", c, flags=re.I)
+                        if "out of" in c.lower():
+                            continue
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*x\b", c, flags=re.I)
                         if m and float(m.group(1)) > 0:
                             return float(m.group(1))
+                    for c in reversed(cells[1:]):
+                        if "out of" in c.lower() or "," in c:
+                            continue
+                        m = re.fullmatch(r"\d+(?:\.\d+)?", c.strip())
+                        if m and float(m.group(0)) > 0:
+                            return float(m.group(0))
     except Exception:
         pass
     return 0.0
@@ -168,7 +194,6 @@ def fetch_mainboard_ipos():
     ts = int(datetime.now(IST).timestamp())
     sess = requests.Session()
 
-    # Fetch both GMP table (331) and Live Subscription table (333)
     gmp_url = f"https://www.investorgain.com/report/live-ipo-gmp/331/?_={ts}"
     r = sess.get(gmp_url, headers=HEADERS, timeout=20)
     r.raise_for_status()
@@ -239,7 +264,6 @@ def fetch_mainboard_ipos():
         else:
             est_display = "-"
 
-        # Match RII (Retail) subscription from report 333 first, then /subscription/ fallback
         k = norm_key(display_name)
         rii_val = rii_map.get(k, 0.0)
         if rii_val <= 0 and rii_map:
