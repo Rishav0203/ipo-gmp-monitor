@@ -11,7 +11,13 @@ st.set_page_config(page_title="Mainboard IPOs & Retail Odds", page_icon="📈", 
 
 st.markdown("""
 <style>
-    .block-container { padding-top: 1.1rem; padding-bottom: 1.5rem; max-width: 1220px; }
+    .block-container {
+        padding-top: 1.0rem;
+        padding-bottom: 1.5rem;
+        padding-left: 0.8rem;
+        padding-right: 0.8rem;
+        max-width: 100%;
+    }
     h1 { font-size: 1.35rem !important; margin-bottom: 0.25rem !important; }
 </style>
 """, unsafe_allow_html=True)
@@ -96,7 +102,6 @@ def fetch_retail_rii(detail_url):
     id_match = re.search(r"/(\d+)/?$", detail_url)
     ipo_id = id_match.group(1) if id_match else None
 
-    # 1. Try direct JSON subscription endpoint if ID is available
     if ipo_id:
         try:
             api_u = f"https://webnodejs.investorgain.com/cloud/ipo/ipo-subscription-read/{ipo_id}?v={ts}"
@@ -120,7 +125,6 @@ def fetch_retail_rii(detail_url):
         except Exception:
             pass
 
-    # 2. Parse Retail (RII) row directly from the IPO detail page HTML table
     try:
         r = requests.get(f"{detail_url}?_={ts}", headers=HEADERS, timeout=10)
         if r.status_code == 200:
@@ -129,9 +133,7 @@ def fetch_retail_rii(detail_url):
                 cells = [td.get_text(" ", strip=True) for td in tr.find_all(["th", "td"])]
                 if not cells:
                     continue
-                first_col = cells[0].lower()
-                if any(k in first_col for k in ("retail", "rii")):
-                    # Look for the subscription 'times' column (usually last or second-to-last column)
+                if any(k in cells[0].lower() for k in ("retail", "rii")):
                     for c in reversed(cells[1:]):
                         m = re.search(r"(\d+(?:\.\d+)?)\s*x?\b", c, flags=re.I)
                         if m and float(m.group(1)) > 0:
@@ -224,7 +226,6 @@ def fetch_mainboard_ipos():
             "sort_dt": list_dt or close_dt or (today + timedelta(days=30)),
         })
 
-    # Fetch true Retail (RII) subscription in parallel only for IPOs that have active/closed bids
     active_urls = [c["detail_url"] if c["has_sub"] else "" for c in candidates]
     if any(active_urls):
         with ThreadPoolExecutor(max_workers=6) as ex:
@@ -270,14 +271,13 @@ def style_row(row, profits, gmps):
     idx = row.name
     profit = profits[idx]
     gmp = gmps[idx]
-    base_pad = "padding: 6px 12px;"
     if profit > 2000:
-        return [f"{base_pad} background-color: #162436; color: #ffffff; font-weight: 600;"] * len(row)
+        return ["background-color: #162436; color: #ffffff; font-weight: 600;"] * len(row)
     if gmp > 0:
-        return [f"{base_pad} color: #4ade80;"] * len(row)
+        return ["color: #4ade80;"] * len(row)
     if gmp < 0:
-        return [f"{base_pad} color: #f87171;"] * len(row)
-    return [f"{base_pad} color: #d97706;"] * len(row)
+        return ["color: #f87171;"] * len(row)
+    return ["color: #d97706;"] * len(row)
 
 
 st.title("📈 Mainboard IPOs & Retail Odds")
@@ -319,18 +319,7 @@ def render_ipo_board():
         styled,
         use_container_width=True,
         hide_index=True,
-        height=min(760, 44 + len(view_df) * 37),
-        column_config={
-            "IPO Name": st.column_config.TextColumn("IPO Name", width="medium"),
-            "Price": st.column_config.TextColumn("Price", width="small"),
-            "Est. List": st.column_config.TextColumn("Est. List", width="medium"),
-            "GMP": st.column_config.TextColumn("GMP", width="medium"),
-            "Lot": st.column_config.TextColumn("Lot", width="small"),
-            "Profit/Lot": st.column_config.TextColumn("Profit/Lot", width="small"),
-            "Retail Odds": st.column_config.TextColumn("Retail Odds", width="small"),
-            "Last Date": st.column_config.TextColumn("Last Date", width="small"),
-            "List Date": st.column_config.TextColumn("List Date", width="small"),
-        },
+        height=min(760, 44 + len(view_df) * 36),
     )
 
 
