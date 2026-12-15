@@ -100,14 +100,14 @@ def format_retail_odds(rii_val):
 
 
 def extract_raw_rii_from_cells(cells, i_rii=-1):
-    """Extracts the raw RII subscription multiple (e.g. 46.87), ignoring '1 out of N' odds strings."""
+    """Extracts the exact raw RII subscription multiple (4th numeric column: Total, QIB, NII, RII)."""
     if 0 <= i_rii < len(cells):
         cell = re.sub(r"1\s*out\s*of\s*\d+", "", cells[i_rii], flags=re.I)
         val = parse_number(cell)
         if val > 0:
             return val
 
-    # Scan subscription columns (QIB, NII, RII, Total) and take the 3rd numeric multiple (RII)
+    # InvestorGain report 333 column order is: Total | QIB | NII | RII
     multiples = []
     for c in cells[1:]:
         if "out of" in c.lower() or "₹" in c or "rs" in c.lower():
@@ -117,8 +117,8 @@ def extract_raw_rii_from_cells(cells, i_rii=-1):
             v = float(m.group(1))
             if 0 < v < 5000:
                 multiples.append(v)
-    if len(multiples) >= 3:
-        return multiples[2]
+    if len(multiples) >= 4:
+        return multiples[3]
     return 0.0
 
 
@@ -170,7 +170,6 @@ def fetch_single_rii_fallback(sess, detail_url, ts):
                     continue
                 cat = cells[0].lower()
                 if any(k in cat for k in ("retail", "rii")) and "nii" not in cat:
-                    # Find 'Subscription' or 'Times' column value, skipping '1 out of N' odds text
                     for c in reversed(cells[1:]):
                         if "out of" in c.lower():
                             continue
