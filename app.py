@@ -3,6 +3,7 @@ import math
 import requests
 import pandas as pd
 import streamlit as st
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 
@@ -19,14 +20,13 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Origin": "https://www.investorgain.com",
-    "Referer": "https://www.investorgain.com/report/live-ipo-gmp/331/",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 
 def clean_ipo_name(raw):
-    s = BeautifulSoup(str(raw), "html.parser").get_text(" ", strip=True)
+    s = str(raw)
     s = re.sub(r"\[email\s*protected\]", "", s, flags=re.I)
     s = re.sub(r"\([^)]*%\)", "", s)
     s = re.sub(r"\b(?:Allotted|Listing\s*Today|Closes\s*Today)\b", "", s, flags=re.I)
@@ -38,8 +38,7 @@ def clean_ipo_name(raw):
 def extract_clean_date_str(raw):
     if not raw:
         return "-"
-    txt = BeautifulSoup(str(raw), "html.parser").get_text(" ", strip=True)
-    m = re.search(r"\b(\d{1,2}-[A-Za-z]{3}(?:-\d{4})?)\b", txt)
+    m = re.search(r"\b(\d{1,2}-[A-Za-z]{3}(?:-\d{4})?)\b", str(raw))
     return m.group(1) if m else "-"
 
 
@@ -63,11 +62,22 @@ def parse_ipo_date(d_str, today):
 
 
 def parse_number(val_str):
-    if val_str is None:
+    if not val_str:
         return 0.0
-    txt = BeautifulSoup(str(val_str), "html.parser").get_text(" ", strip=True)
-    m = re.search(r"-?\d+(?:\.\d+)?", txt.replace(",", ""))
+    m = re.search(r"-?\d+(?:\.\d+)?", str(val_str).replace(",", ""))
     return float(m.group(0)) if m else 0.0
+
+
+def format_gmp(raw_gmp):
+    if not raw_gmp:
+        return "₹0 (0.00%)"
+    s = str(raw_gmp).strip()
+    m = re.search(r"(₹\s*-?\d+(?:\.\d+)?|--)\s*\((-?\d+(?:\.\d+)?%)\)", s)
+    if m:
+        amt = "₹0" if m.group(1) == "--" else m.group(1).replace(" ", "")
+        return f"{amt} ({m.group(2)})"
+    val = parse_number(s)
+    return "₹0 (0.00%)" if val == 0 else f"₹{val:g}"
 
 
 def format_retail_odds(rii_val):
@@ -78,83 +88,96 @@ def format_retail_odds(rii_val):
     return f"1 out of {math.ceil(rii_val):,}"
 
 
-def fetch_retail_sub_from_detail(sess, item_id, slug):
-    """Fetches exact Retail (RII) subscription from InvestorGain's subscription endpoint."""
-    if not item_id:
+def fetch_retail_rii(detail_url):
+    """Fetches true Retail (RII) subscription from the IPO's InvestorGain detail page or subscription API."""
+    if not detail_url:
         return 0.0
     ts = int(datetime.now(IST).timestamp())
-    # 1. Try InvestorGain's live subscription JSON endpoint
-    for sub_url in (
-        f"https://webnodejs.investorgain.com/cloud/ipo/ipo-subscription-read/{item_id}?v={ts}",
-        f"https://www.investorgain.com/gmp/{slug}/{item_id}/" if slug else "",
-    ):
-        if not sub_url:
-            continue
+    id_match = re.search(r"/(\d+)/?$", detail_url)
+    ipo_id = id_match.group(1) if id_match else None
+
+    # 1. Try direct JSON subscription endpoint if ID is available
+    if ipo_id:
         try:
-            r = sess.get(sub_url, headers=HEADERS, timeout=10)
-            if r.status_code != 200:
-                continue
-            if "application/json" in r.headers.get("Content-Type", "") or r.text.strip().startswith("{"):
-                js = r.json()
-                data_obj = js.get("data") or js
-                if isinstance(data_obj, dict):
+            api_u = f"https://webnodejs.investorgain.com/cloud/ipo/ipo-subscription-read/{ipo_id}?v={ts}"
+            r_api = requests.get(api_u, headers={**HEADERS, "Accept": "application/json"}, timeout=8)
+            if r_api.status_code == 200 and r_api.text.strip().startswith("{"):
+                js = r_api.json()
+                d_obj = js.get("data") or js
+                if isinstance(d_obj, dict):
                     for k in ("rii", "retail", "RII", "retail_sub", "rii_sub"):
-                        if k in data_obj and parse_number(data_obj[k]) > 0:
-                            return parse_number(data_obj[k])
-                    # Check nested subscription rows list
-                    sub_list = data_obj.get("ipo_subscription_detail") or data_obj.get("subscription") or []
-                    if isinstance(sub_list, list):
-                        for row in sub_list:
-                            cat = str(row.get("category") or row.get("Category") or "").lower()
+                        val = parse_number(str(d_obj.get(k, "")))
+                        if val > 0:
+                            return val
+                    sub_rows = d_obj.get("ipo_subscription_detail") or d_obj.get("subscription") or []
+                    if isinstance(sub_rows, list):
+                        for sr in sub_rows:
+                            cat = str(sr.get("category") or sr.get("Category") or "").lower()
                             if "retail" in cat or "rii" in cat:
-                                val = parse_number(row.get("subscription") or row.get("sub") or row.get("times"))
+                                val = parse_number(str(sr.get("subscription") or sr.get("sub") or sr.get("times") or ""))
                                 if val > 0:
                                     return val
-            else:
-                soup = BeautifulSoup(r.text, "html.parser")
-                for tr in soup.select("table tr"):
-                    cells = [td.get_text(" ", strip=True) for td in tr.find_all(["th", "td"])]
-                    if cells and any("retail" in c.lower() or "rii" in c.lower() for c in cells):
-                        for c in reversed(cells):
-                            m = re.search(r"(\d+(?:\.\d+)?)\s*x?\b", c, flags=re.I)
-                            if m and float(m.group(1)) > 0:
-                                return float(m.group(1))
         except Exception:
-            continue
+            pass
+
+    # 2. Parse Retail (RII) row directly from the IPO detail page HTML table
+    try:
+        r = requests.get(f"{detail_url}?_={ts}", headers=HEADERS, timeout=10)
+        if r.status_code == 200:
+            soup = BeautifulSoup(r.text, "html.parser")
+            for tr in soup.select("table tr"):
+                cells = [td.get_text(" ", strip=True) for td in tr.find_all(["th", "td"])]
+                if not cells:
+                    continue
+                first_col = cells[0].lower()
+                if any(k in first_col for k in ("retail", "rii")):
+                    # Look for the subscription 'times' column (usually last or second-to-last column)
+                    for c in reversed(cells[1:]):
+                        m = re.search(r"(\d+(?:\.\d+)?)\s*x?\b", c, flags=re.I)
+                        if m and float(m.group(1)) > 0:
+                            return float(m.group(1))
+    except Exception:
+        pass
     return 0.0
 
 
 @st.cache_data(ttl=55)
 def fetch_mainboard_ipos():
-    now_ist = datetime.now(IST)
-    today = now_ist.date()
-    ts = int(now_ist.timestamp())
-    fy_start = today.year if today.month >= 4 else today.year - 1
-    fy_str = f"{fy_start}-{str(fy_start + 1)[-2:]}"
-
-    sess = requests.Session()
-    api_url = f"https://webnodejs.investorgain.com/cloud/report/data-read/331/1/{today.month}/{today.year}/{fy_str}/0/all?search=&v={ts}"
-
-    r = sess.get(api_url, headers=HEADERS, timeout=20)
+    today = datetime.now(IST).date()
+    ts = int(datetime.now(IST).timestamp())
+    url = f"https://www.investorgain.com/report/live-ipo-gmp/331/?_={ts}"
+    r = requests.get(url, headers=HEADERS, timeout=20)
     r.raise_for_status()
-    payload = r.json()
-    records = payload.get("reportTableData") or []
+    soup = BeautifulSoup(r.text, "html.parser")
 
-    rows_out = []
+    headers = [th.get_text(" ", strip=True).lower() for th in soup.select("table th")]
+    idx = lambda ks, d: next((i for i, h in enumerate(headers) if any(k in h for k in ks)), d)
+
+    i_name = idx(["name"], 0)
+    i_price = idx(["price"], 1)
+    i_gmp = idx(["gmp"], 2)
+    i_lot = idx(["lot"], 6)
+    i_close = idx(["close"], 8)
+    i_list = idx(["listing"], 10)
+
+    candidates = []
     seen = set()
 
-    for rec in records:
-        cat = str(rec.get("~IPO_Category") or rec.get("Category") or "").lower()
-        name_html = str(rec.get("Name") or rec.get("~ipo_name") or "")
-        if "sme" in cat or "sme" in name_html.lower():
+    for tr in soup.select("table tr"):
+        cols = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+        if len(cols) < 8 or not cols[i_name] or "name" in cols[i_name].lower():
             continue
 
-        display_name = clean_ipo_name(rec.get("~ipo_name") or name_html)
+        row_blob = " ".join(cols).lower()
+        if "sme" in row_blob:
+            continue
+
+        display_name = clean_ipo_name(cols[i_name])
         if not display_name or display_name in seen:
             continue
 
-        close_str = extract_clean_date_str(rec.get("Close") or rec.get("~Srt_Close") or "-")
-        list_str = extract_clean_date_str(rec.get("Listing") or rec.get("~Str_Listing") or "-")
+        close_str = extract_clean_date_str(cols[i_close] if i_close < len(cols) else "-")
+        list_str = extract_clean_date_str(cols[i_list] if i_list < len(cols) else "-")
         close_dt = parse_ipo_date(close_str, today)
         list_dt = parse_ipo_date(list_str, today)
 
@@ -166,51 +189,77 @@ def fetch_mainboard_ipos():
             if close_dt < today:
                 continue
 
-        price_val = parse_number(rec.get("Price"))
-        gmp_val = parse_number(rec.get("~GMP") if rec.get("~GMP") is not None else rec.get("GMP"))
-        lot_val = int(parse_number(rec.get("Lot")))
+        price_val = parse_number(cols[i_price] if i_price < len(cols) else "")
+        gmp_raw = cols[i_gmp] if i_gmp < len(cols) else ""
+        gmp_val = parse_number(gmp_raw) if "--" not in gmp_raw.split("(")[0] else 0.0
+
+        has_sub = False
+        lot_val = 0
+        for c in cols[3:9]:
+            if re.search(r"\d+(?:\.\d+)?\s*x\b", c, flags=re.I):
+                has_sub = True
+            elif re.fullmatch(r"[\d,]+", c.strip()) and 1 <= int(c.replace(",", "")) <= 50000:
+                lot_val = int(c.replace(",", ""))
+
+        if lot_val == 0 and i_lot < len(cols):
+            lot_val = int(parse_number(cols[i_lot]))
+
+        a_tag = tr.find("a", href=True)
+        detail_url = ""
+        if a_tag:
+            href = a_tag["href"]
+            detail_url = href if href.startswith("http") else f"https://www.investorgain.com{href}"
+
+        seen.add(display_name)
+        candidates.append({
+            "display_name": display_name,
+            "price_val": price_val,
+            "gmp_raw": gmp_raw,
+            "gmp_val": gmp_val,
+            "lot_val": lot_val,
+            "has_sub": has_sub,
+            "detail_url": detail_url,
+            "close_str": close_str,
+            "list_str": list_str,
+            "sort_dt": list_dt or close_dt or (today + timedelta(days=30)),
+        })
+
+    # Fetch true Retail (RII) subscription in parallel only for IPOs that have active/closed bids
+    active_urls = [c["detail_url"] if c["has_sub"] else "" for c in candidates]
+    if any(active_urls):
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            rii_results = list(ex.map(fetch_retail_rii, active_urls))
+    else:
+        rii_results = [0.0] * len(candidates)
+
+    rows_out = []
+    for c, rii_val in zip(candidates, rii_results):
+        price_val = c["price_val"]
+        gmp_val = c["gmp_val"]
+        lot_val = c["lot_val"]
         profit_lot = round(gmp_val * lot_val) if (gmp_val != 0 and lot_val > 0) else 0
 
         if price_val > 0:
             est_price = round(price_val + gmp_val)
             pct = (gmp_val / price_val) * 100
             est_display = f"Rs.{est_price:,} ({pct:+.2f}%)"
-            gmp_display = f"₹{gmp_val:g} ({pct:.2f}%)" if gmp_val != 0 else "₹0 (0.00%)"
         else:
             est_display = "-"
-            gmp_display = f"₹{gmp_val:g}" if gmp_val != 0 else "₹0 (0.00%)"
 
-        # Extract true Retail (RII) subscription (not Total Sub)
-        rii_val = 0.0
-        for rii_key in ("~rii", "~RII", "RII", "Retail", "~retail_sub", "~RII_Sub"):
-            if rii_key in rec and parse_number(rec[rii_key]) > 0:
-                rii_val = parse_number(rec[rii_key])
-                break
-
-        # If RII is not directly in summary row, fetch from the IPO's subscription breakdown
-        total_sub_val = parse_number(rec.get("Sub"))
-        if rii_val <= 0 and total_sub_val > 0:
-            item_id = rec.get("~id") or rec.get("id")
-            slug = str(rec.get("~urlrewrite_folder_name") or "").strip("/")
-            rii_val = fetch_retail_sub_from_detail(sess, item_id, slug)
-
-        retail_odds = format_retail_odds(rii_val)
         star_prefix = "★ " if profit_lot > 2000 else ""
-        seen.add(display_name)
-
         rows_out.append({
-            "IPO Name": f"{star_prefix}{display_name}",
+            "IPO Name": f"{star_prefix}{c['display_name']}",
             "Price": f"Rs.{int(price_val):,}" if price_val > 0 else "-",
             "Est. List": est_display,
-            "GMP": gmp_display,
+            "GMP": format_gmp(c["gmp_raw"]),
             "Lot": f"{lot_val:,}" if lot_val > 0 else "-",
             "Profit/Lot": f"Rs.{profit_lot:,}" if profit_lot != 0 else "-",
-            "Retail Odds": retail_odds,
-            "Last Date": close_str,
-            "List Date": list_str,
+            "Retail Odds": format_retail_odds(rii_val),
+            "Last Date": c["close_str"],
+            "List Date": c["list_str"],
             "_profit": profit_lot,
             "_gmp": gmp_val,
-            "_sort_dt": list_dt or close_dt or (today + timedelta(days=30)),
+            "_sort_dt": c["sort_dt"],
         })
 
     rows_out.sort(key=lambda x: x["_sort_dt"], reverse=True)
