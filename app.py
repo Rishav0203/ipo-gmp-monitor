@@ -9,7 +9,7 @@ st.set_page_config(page_title="Mainboard IPOs & Retail Odds", page_icon="📈", 
 
 st.markdown("""
 <style>
-    .block-container { padding-top: 1.2rem; padding-bottom: 1.5rem; max-width: 1180px; }
+    .block-container { padding-top: 1.1rem; padding-bottom: 1.5rem; max-width: 1220px; }
     h1 { font-size: 1.35rem !important; margin-bottom: 0.25rem !important; }
 </style>
 """, unsafe_allow_html=True)
@@ -23,11 +23,28 @@ HEADERS = {
 }
 
 
+def clean_ipo_name(raw):
+    s = str(raw)
+    s = re.sub(r"\[email\s*protected\]", "", s, flags=re.I)
+    s = re.sub(r"\([^)]*%\)", "", s)
+    s = re.sub(r"\b(?:Allotted|Listing\s*Today|Closes\s*Today)\b", "", s, flags=re.I)
+    s = re.sub(r"\s*\(IPO\s*\)?[UOCCT]+\s*$", "", s, flags=re.I)
+    s = re.sub(r"\s+(?:U|O|CT|C)\s*$", "", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def extract_clean_date_str(raw):
+    if not raw:
+        return "-"
+    m = re.search(r"\b(\d{1,2}-[A-Za-z]{3}(?:-\d{4})?)\b", str(raw))
+    return m.group(1) if m else "-"
+
+
 def parse_ipo_date(d_str, today):
-    if not d_str or str(d_str).strip() in ("", "-", "TBA", "NA"):
+    clean_d = extract_clean_date_str(d_str)
+    if clean_d == "-":
         return None
-    clean_d = str(d_str).strip().split()[0]
-    for fmt in ("%d-%b-%Y", "%d-%b", "%Y-%m-%d", "%d/%m/%Y"):
+    for fmt in ("%d-%b-%Y", "%d-%b"):
         try:
             if fmt == "%d-%b":
                 dt = datetime.strptime(f"{clean_d}-{today.year}", "%d-%b-%Y").date()
@@ -49,14 +66,25 @@ def parse_number(val_str):
     return float(m.group(0)) if m else 0.0
 
 
+def format_gmp(raw_gmp):
+    if not raw_gmp:
+        return "₹0 (0.00%)"
+    s = str(raw_gmp).strip()
+    m = re.search(r"(₹\s*-?\d+(?:\.\d+)?|--)\s*\((-?\d+(?:\.\d+)?%)\)", s)
+    if m:
+        amt = "₹0" if m.group(1) == "--" else m.group(1).replace(" ", "")
+        return f"{amt} ({m.group(2)})"
+    val = parse_number(s)
+    if val == 0:
+        return "₹0 (0.00%)"
+    return f"₹{val:g}"
+
+
 def parse_retail_odds(sub_text):
     if not sub_text:
         return "Pending"
     m = re.search(r"(\d+(?:\.\d+)?)\s*x", str(sub_text), flags=re.I)
-    if not m:
-        val = parse_number(sub_text)
-    else:
-        val = float(m.group(1))
+    val = float(m.group(1)) if m else parse_number(sub_text)
     if val <= 0:
         return "Pending"
     if val <= 1.0:
@@ -80,13 +108,10 @@ def fetch_mainboard_ipos():
     i_name = idx(["name"], 0)
     i_price = idx(["price"], 1)
     i_gmp = idx(["gmp"], 2)
-    i_est = idx(["est", "listing price"], 3)
-    i_sub = idx(["sub"], 5)
-    i_lot = idx(["lot"], 7)
-    i_open = idx(["open"], 8)
-    i_close = idx(["close"], 9)
-    i_boa = idx(["boa", "allotment"], 10)
-    i_list = idx(["listing"], 11)
+    i_sub = idx(["sub"], 4)
+    i_lot = idx(["lot"], 6)
+    i_close = idx(["close"], 8)
+    i_list = idx(["listing"], 10)
 
     rows_out = []
     seen = set()
@@ -100,17 +125,16 @@ def fetch_mainboard_ipos():
         if "sme" in row_blob:
             continue
 
-        raw_name = re.sub(r"\([^)]*%\)", "", cols[i_name]).strip()
-        raw_name = re.sub(r"\s+", " ", raw_name)
-        if not raw_name or raw_name in seen:
+        display_name = clean_ipo_name(cols[i_name])
+        if not display_name or display_name in seen:
             continue
 
-        close_str = cols[i_close] if i_close < len(cols) else "-"
-        list_str = cols[i_list] if i_list < len(cols) else "-"
+        close_str = extract_clean_date_str(cols[i_close] if i_close < len(cols) else "-")
+        list_str = extract_clean_date_str(cols[i_list] if i_list < len(cols) else "-")
         close_dt = parse_ipo_date(close_str, today)
         list_dt = parse_ipo_date(list_str, today)
 
-        # Keep IPOs visible from Upcoming/Open all the way until List Date passes
+        # Keep IPOs visible until List Date passes
         if list_dt is not None:
             if list_dt < today:
                 continue
@@ -119,36 +143,46 @@ def fetch_mainboard_ipos():
                 continue
 
         price_val = parse_number(cols[i_price] if i_price < len(cols) else "")
-        gmp_val = parse_number(cols[i_gmp] if i_gmp < len(cols) else "")
-        lot_val = int(parse_number(cols[i_lot] if i_lot < len(cols) else ""))
+        gmp_raw = cols[i_gmp] if i_gmp < len(cols) else ""
+        gmp_val = parse_number(gmp_raw) if "--" not in gmp_raw.split("(")[0] else 0.0
+
+        # Dynamically find Lot & Sub across shifted columns so Est. List & Lot never swap
+        sub_str = ""
+        lot_val = 0
+        for c in cols[3:9]:
+            if re.search(r"\d+(?:\.\d+)?\s*x\b", c, flags=re.I):
+                sub_str = c
+            elif re.fullmatch(r"[\d,]+", c.strip()) and 1 <= int(c.replace(",", "")) <= 50000:
+                lot_val = int(c.replace(",", ""))
+
+        if lot_val == 0 and i_lot < len(cols):
+            lot_val = int(parse_number(cols[i_lot]))
+
         profit_lot = round(gmp_val * lot_val) if (gmp_val != 0 and lot_val > 0) else 0
 
-        est_raw = cols[i_est] if i_est < len(cols) else "-"
-        if est_raw in ("-", "") and price_val > 0:
+        if price_val > 0:
             est_price = round(price_val + gmp_val)
             pct = (gmp_val / price_val) * 100
             est_display = f"Rs.{est_price:,} ({pct:+.2f}%)"
         else:
-            est_display = est_raw
+            est_display = "-"
 
-        gmp_raw = cols[i_gmp] if i_gmp < len(cols) else "-"
-        sub_raw = cols[i_sub] if i_sub < len(cols) else ""
-        retail_odds = parse_retail_odds(sub_raw)
-
+        retail_odds = parse_retail_odds(sub_str)
         star_prefix = "★ " if profit_lot > 2000 else ""
-        seen.add(raw_name)
+        seen.add(display_name)
 
         rows_out.append({
-            "IPO Name": f"{star_prefix}{raw_name}",
+            "IPO Name": f"{star_prefix}{display_name}",
             "Price": f"Rs.{int(price_val):,}" if price_val > 0 else "-",
             "Est. List": est_display,
-            "GMP": gmp_raw,
+            "GMP": format_gmp(gmp_raw),
             "Lot": f"{lot_val:,}" if lot_val > 0 else "-",
             "Profit/Lot": f"Rs.{profit_lot:,}" if profit_lot != 0 else "-",
             "Retail Odds": retail_odds,
             "Last Date": close_str,
             "List Date": list_str,
             "_profit": profit_lot,
+            "_gmp": gmp_val,
             "_sort_dt": list_dt or close_dt or (today + timedelta(days=30)),
         })
 
@@ -156,15 +190,18 @@ def fetch_mainboard_ipos():
     return rows_out
 
 
-def style_row(row):
-    profit = row["_profit"]
+def style_row(row, profits, gmps):
+    idx = row.name
+    profit = profits[idx]
+    gmp = gmps[idx]
+    base_pad = "padding: 6px 12px;"
     if profit > 2000:
-        return ["background-color: #162436; color: #ffffff; font-weight: 600;"] * len(row)
-    if profit > 0:
-        return ["color: #4ade80;"] * len(row)
-    if profit < 0:
-        return ["color: #f87171;"] * len(row)
-    return ["color: #d97706;"] * len(row)
+        return [f"{base_pad} background-color: #162436; color: #ffffff; font-weight: 600;"] * len(row)
+    if gmp > 0:
+        return [f"{base_pad} color: #4ade80;"] * len(row)
+    if gmp < 0:
+        return [f"{base_pad} color: #f87171;"] * len(row)
+    return [f"{base_pad} color: #d97706;"] * len(row)
 
 
 st.title("📈 Mainboard IPOs & Retail Odds")
@@ -194,20 +231,30 @@ def render_ipo_board():
         return
 
     df = pd.DataFrame(data)
-    display_cols = ["IPO Name", "Price", "Est. List", "GMP", "Lot", "Profit/Lot", "Retail Odds", "Last Date", "List Date"]
+    profits = df["_profit"].tolist()
+    gmps = df["_gmp"].tolist()
 
-    styled = (
-        df[display_cols + ["_profit"]]
-        .style
-        .apply(style_row, axis=1)
-        .hide(axis="columns", subset=["_profit"])
-    )
+    display_cols = ["IPO Name", "Price", "Est. List", "GMP", "Lot", "Profit/Lot", "Retail Odds", "Last Date", "List Date"]
+    view_df = df[display_cols].copy()
+
+    styled = view_df.style.apply(style_row, profits=profits, gmps=gmps, axis=1)
 
     st.dataframe(
         styled,
         use_container_width=True,
         hide_index=True,
-        height=min(750, 44 + len(df) * 36),
+        height=min(760, 44 + len(view_df) * 37),
+        column_config={
+            "IPO Name": st.column_config.TextColumn("IPO Name", width="medium"),
+            "Price": st.column_config.TextColumn("Price", width="small"),
+            "Est. List": st.column_config.TextColumn("Est. List", width="medium"),
+            "GMP": st.column_config.TextColumn("GMP", width="medium"),
+            "Lot": st.column_config.TextColumn("Lot", width="small"),
+            "Profit/Lot": st.column_config.TextColumn("Profit/Lot", width="small"),
+            "Retail Odds": st.column_config.TextColumn("Retail Odds", width="small"),
+            "Last Date": st.column_config.TextColumn("Last Date", width="small"),
+            "List Date": st.column_config.TextColumn("List Date", width="small"),
+        },
     )
 
 
