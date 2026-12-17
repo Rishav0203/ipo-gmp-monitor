@@ -256,9 +256,9 @@ def fetch_mainboard_ipos():
         close_dt = parse_ipo_date(close_str, today)
         list_dt = parse_ipo_date(list_str, today)
 
-        # Keep IPOs visible until List Date passes
+        # Hide IPOs once List Date arrives (already listed)
         if list_dt is not None:
-            if list_dt < today:
+            if list_dt <= today:
                 continue
         elif close_dt is not None:
             if close_dt < today:
@@ -346,7 +346,7 @@ with ctrl_col2:
 @st.fragment(run_every="60s" if auto_refresh else None)
 def render_ipo_board():
     now_ist = datetime.now(IST).strftime("%H:%M:%S IST")
-    st.caption(f"Last updated: {now_ist} • ★ Profit/Lot > ₹2,000 • Showing all active & closed IPOs until listing")
+    st.caption(f"Last updated: {now_ist} • ★ Profit/Lot > ₹2,000 • Showing upcoming, open & awaiting-listing IPOs")
 
     try:
         data = fetch_mainboard_ipos()
